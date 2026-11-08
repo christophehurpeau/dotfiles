@@ -64,6 +64,9 @@ alias yw='_use_p p r watch'
 alias yl='_use_p p r lint'
 alias yn='_use_p p x node'
 
+# npx ignores min-release-age-exclude (npm 11.19.1), so bypass the release-age filter for this package only
+alias rfapp='npx --min-release-age=0 @reviewflow/app'
+
 alias weather='curl wttr.in'
 alias mypublicip='curl ipinfo.io/ip'
 
