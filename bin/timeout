@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# timeout: run a command with a time limit, like GNU timeout (missing on macOS).
+# Usage: timeout [-s SIGNAL] [-k DURATION] [--preserve-status] DURATION COMMAND [ARG]...
+# DURATION: a number (fractions allowed) with an optional suffix s, m, h or d; 0 disables the limit.
+# On expiry, SIGNAL (default TERM) goes to the command and all its descendants;
+# with -k, KILL follows after that extra delay if they are still running.
+# Exit status: 124 on timeout (137 if KILL was needed), 125 on a usage error, else the command's.
+
+usage() {
+  echo "Usage: timeout [-s SIGNAL] [-k DURATION] [--preserve-status] DURATION COMMAND [ARG]..." >&2
+  exit 125
+}
+
+seconds() {
+  awk -v d="$1" 'BEGIN {
+    if (d !~ /^[0-9]*\.?[0-9]+[smhd]?$/) exit 1
+    u = substr(d, length(d)); n = d + 0
+    if (u == "m") n *= 60; else if (u == "h") n *= 3600; else if (u == "d") n *= 86400
+    print n
+  }'
+}
+
+# Signals the descendants first, so none is reparented away before it is found.
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$2"); do kill_tree "$1" "$child"; done
+  kill -s "$1" "$2" 2>/dev/null
+}
+
+signal=TERM
+kill_after=
+preserve=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -s | --signal) [ $# -ge 2 ] || usage; signal=$2; shift 2 ;;
+    --signal=*) signal=${1#*=}; shift ;;
+    -k | --kill-after) [ $# -ge 2 ] || usage; kill_after=$2; shift 2 ;;
+    --kill-after=*) kill_after=${1#*=}; shift ;;
+    --preserve-status) preserve=1; shift ;;
+    --foreground) shift ;;
+    --) shift; break ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 2 ] || usage
+duration=$(seconds "$1") || usage
+shift
+if [ -n "$kill_after" ]; then kill_after=$(seconds "$kill_after") || usage; fi
+signal=${signal#SIG}
+kill -l "$signal" >/dev/null 2>&1 || usage
+
+if awk -v n="$duration" 'BEGIN { exit !(n == 0) }'; then exec "$@"; fi
+
+marker=$(mktemp -t timeout) || exit 125
+# Explicit <&0: a background job would otherwise read from /dev/null.
+"$@" <&0 &
+pid=$!
+(
+  sleep "$duration"
+  echo timeout >"$marker"
+  kill_tree "$signal" "$pid"
+  if [ -n "$kill_after" ]; then
+    sleep "$kill_after"
+    kill -0 "$pid" 2>/dev/null && echo kill >"$marker" && kill_tree KILL "$pid"
+  fi
+) &
+watcher=$!
+# A background job ignores SIGINT: forward interruptions to the command.
+trap 'kill_tree TERM "$pid"' INT TERM HUP
+
+while :; do
+  wait "$pid" 2>/dev/null
+  status=$?
+  kill -0 "$pid" 2>/dev/null || break
+done
+
+kill_tree TERM "$watcher"
+wait "$watcher" 2>/dev/null
+outcome=$(cat "$marker")
+rm -f "$marker"
+if [ -n "$outcome" ] && [ -z "$preserve" ]; then
+  [ "$outcome" = kill ] && exit 137
+  exit 124
+fi
+exit "$status"
