@@ -1,0 +1,574 @@
+#!/usr/bin/env bash
+# mac-cleanup: reclaim disk space from Homebrew, the JS package-manager caches,
+# Gradle, Xcode, CocoaPods, SwiftPM and Cypress.
+#
+# Everything is pruned against a single age threshold (--days, default 183, so
+# roughly 6 months). macOS does not keep atime up to date on the APFS system
+# volume, so mtime -- when the entry was downloaded or extracted -- is the only
+# usable age signal. An entry still used every day but downloaded long ago is
+# therefore removed too; the tool re-downloads or regenerates it on next use.
+# Caches that are cheap to rebuild are wiped regardless of age: Xcode
+# DerivedData and DocumentationCache, Gradle fileHashes, CocoaPods and SwiftPM.
+# Xcode device support files are removed by OS version instead of age.
+#
+# pnpm, yarn (nmMode: hardlinks-global) and npm keep content-addressed stores
+# whose files are hardlinked into node_modules. Deleting a file whose link count
+# is above 1 frees no space at all (the inode stays alive through the other
+# links) and only forces a re-download, so those stores are pruned with
+# `-links 1`, or with the package manager's own prune command when it has one.
+#
+# Sections: brew, yarn, pnpm, bun, npm, gradle, xcode, cocoapods, swiftpm,
+# cypress. Pass names to run only some of them. A section whose tool is not
+# installed is skipped.
+#
+#   mac-cleanup                clean everything
+#   mac-cleanup -n             dry run, report what would be removed
+#   mac-cleanup -d 90          90-day threshold instead of 6 months
+#   mac-cleanup -n pnpm bun    dry run, pnpm and bun only
+
+set -euo pipefail
+
+NOCOLOR='\033[0m'
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+DARKGRAY='\033[1;30m'
+
+ALL_SECTIONS=(brew yarn pnpm bun npm gradle xcode cocoapods swiftpm cypress)
+DAYS=183
+DRY_RUN=0
+RECLAIMED_KB=0
+SECTIONS=()
+
+WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/mac-cleanup.XXXXXX")
+trap 'rm -rf "$WORKDIR"' EXIT
+
+usage() {
+  cat <<'EOF'
+mac-cleanup - reclaim disk space from Homebrew, JS package-manager caches,
+Gradle, Xcode, CocoaPods, SwiftPM and Cypress
+
+Usage: mac-cleanup [options] [section...]
+
+Sections (default: all of them, in this order)
+  brew       brew cleanup -s (cache + old versions), brew autoremove,
+             prune-prefix
+  yarn       yarn classic cache, berry global cache, berry hardlinks-global
+             store
+  pnpm       pnpm store prune, plus stores left behind by older pnpm versions
+  bun        bun install cache, then dangling symlinks and empty dirs
+  npm        old _cacache content, then `npm cache verify` to reindex
+  gradle     stops the daemons, old version caches, wrapper dists and daemon
+             logs, then every fileHashes cache (rebuilt on the next build)
+  xcode      all of DerivedData and DocumentationCache, device support files
+             for OS versions older than the newest one, old archives,
+             simulators whose runtime is no longer installed
+  cocoapods  all of the CocoaPods download cache
+  swiftpm    all of the SwiftPM cache (repository mirrors, binary artifacts)
+  cypress    old Cypress binaries
+
+Options
+  -n, --dry-run      report what would be removed, remove nothing
+  -d, --days <n>     age threshold in days (default: 183, ~6 months)
+  -h, --help         show this help
+
+Age is read from mtime (macOS does not maintain atime), so entries still in
+use but downloaded long ago are removed as well and re-downloaded on demand.
+EOF
+}
+
+# Human-readable size from a KB count.
+_human() {
+  awk -v kb="${1:-0}" 'BEGIN {
+    split("KB MB GB TB", unit, " ")
+    i = 1
+    while (kb >= 1024 && i < 4) { kb /= 1024; i++ }
+    printf "%.1f %s\n", kb, unit[i]
+  }'
+}
+
+# Total size in KB of the paths that exist among the arguments.
+_size_kb() {
+  local total=0 path size
+  for path in "$@"; do
+    [ -e "$path" ] || continue
+    size=$(du -sk "$path" 2>/dev/null | awk 'NR == 1 { print $1 }')
+    total=$((total + ${size:-0}))
+  done
+  printf '%s\n' "$total"
+}
+
+# Free space in KB on the data volume.
+_free_kb() {
+  { df -k /System/Volumes/Data 2>/dev/null || df -k /; } | awk 'NR == 2 { print $4 }'
+}
+
+# OS major version in a DeviceSupport entry name: 17 for
+# "iPhone15,2 17.5.1 (21F90)" or "17.5.1 (21F90)". Empty when there is none.
+_os_major() {
+  printf '%s\n' "$1" | awk '{
+    for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+(\.[0-9]+)+$/) { split($i, v, "."); print v[1]; exit }
+  }'
+}
+
+# Newest OS major version among the entries of a DeviceSupport folder.
+_os_newest_major() {
+  local entry major newest=0
+  for entry in "$1"/*; do
+    [ -e "$entry" ] || continue
+    major=$(_os_major "$(basename "$entry")")
+    if [ -n "$major" ] && [ "$major" -gt "$newest" ]; then
+      newest=$major
+    fi
+  done
+  printf '%s\n' "$newest"
+}
+
+# NUL-separated entries of a DeviceSupport folder whose OS major version is
+# below the given one. Entries without a recognizable version are kept.
+_os_entries_below() {
+  local entry major
+  for entry in "$1"/*; do
+    [ -e "$entry" ] || continue
+    major=$(_os_major "$(basename "$entry")")
+    if [ -n "$major" ] && [ "$major" -lt "$2" ]; then
+      printf '%s\0' "$entry"
+    fi
+  done
+}
+
+_section() {
+  printf "\n${BLUE}==> %s${NOCOLOR}\n" "$1"
+}
+
+_skip() {
+  printf "    ${DARKGRAY}skipped: %s${NOCOLOR}\n" "$1"
+}
+
+# Remove everything matched by a find command, reporting count and freed size.
+# The find command must end with -print0.
+# Usage: _prune "<label>" find <path> <expr...> -print0
+_prune() {
+  local label="$1"
+  shift
+  local list count kb
+  list="$WORKDIR/list"
+  "$@" >"$list" 2>/dev/null || true
+  count=$(tr -cd '\0' <"$list" | wc -c | tr -d ' ')
+  if [ "$count" -eq 0 ]; then
+    printf "    ${DARKGRAY}%s: nothing to remove${NOCOLOR}\n" "$label"
+    return 0
+  fi
+  # A single du over the whole match list; xargs may split it into several
+  # batches, hence the sum over every "total" line rather than the last one.
+  kb=$(xargs -0 du -ck <"$list" 2>/dev/null | awk '$2 == "total" { sum += $1 } END { print sum + 0 }')
+  local plural='entries'
+  [ "$count" -eq 1 ] && plural='entry'
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "    ${YELLOW}would remove${NOCOLOR} %s: %s %s, %s\n" "$label" "$count" "$plural" "$(_human "$kb")"
+  else
+    xargs -0 rm -rf <"$list"
+    printf "    ${GREEN}removed${NOCOLOR} %s: %s %s, %s\n" "$label" "$count" "$plural" "$(_human "$kb")"
+  fi
+  RECLAIMED_KB=$((RECLAIMED_KB + kb))
+}
+
+# Report the delta of a set of paths measured before/after a command ran.
+_report_delta() {
+  local label="$1" before="$2" after="$3"
+  local kb=$((before - after))
+  [ "$kb" -lt 0 ] && kb=0
+  if [ "$kb" -eq 0 ]; then
+    printf "    ${DARKGRAY}%s: nothing freed${NOCOLOR}\n" "$label"
+    return 0
+  fi
+  printf "    ${GREEN}freed${NOCOLOR} %s: %s\n" "$label" "$(_human "$kb")"
+  RECLAIMED_KB=$((RECLAIMED_KB + kb))
+}
+
+clean_brew() {
+  _section 'Homebrew'
+  if ! command -v brew >/dev/null 2>&1; then
+    _skip 'brew not installed'
+    return 0
+  fi
+
+  local cache cellar before after
+  cache=$(brew --cache)
+  cellar=$(brew --cellar 2>/dev/null || true)
+
+  # -s scrubs the downloads of the installed (latest) versions as well: once a
+  # bottle is poured its download is dead weight, whatever its age.
+  if [ "$DRY_RUN" -eq 1 ]; then
+    brew cleanup -s --dry-run --prune="$DAYS" || true
+    brew autoremove --dry-run || true
+    return 0
+  fi
+
+  before=$(_size_kb "$cache" "$cellar")
+  # --prune overrides Homebrew's own 120-day default so a single threshold
+  # governs the whole script. --prune-prefix only drops broken symlinks.
+  brew cleanup -s --prune="$DAYS"
+  brew cleanup --prune-prefix
+  brew autoremove
+  after=$(_size_kb "$cache" "$cellar")
+  _report_delta 'brew cache + cellar' "$before" "$after"
+}
+
+clean_yarn() {
+  _section 'Yarn'
+  local found=0
+
+  # Yarn classic: one directory per package under <cache>/v6.
+  local classic=''
+  if command -v yarn >/dev/null 2>&1 && [ "$(yarn --version 2>/dev/null | cut -d. -f1)" = '1' ]; then
+    classic=$(yarn cache dir 2>/dev/null || true)
+  fi
+  [ -n "$classic" ] || classic="$HOME/Library/Caches/Yarn/v6"
+  if [ -d "$classic" ]; then
+    found=1
+    _prune 'yarn classic cache' find "$classic" -mindepth 1 -maxdepth 1 -mtime +"$DAYS" -print0
+  fi
+
+  # Yarn berry global cache: one zip per package version.
+  local berryCache="$HOME/.yarn/berry/cache"
+  if [ -d "$berryCache" ]; then
+    found=1
+    _prune 'yarn berry cache' find "$berryCache" -mindepth 1 -maxdepth 1 -name '*.zip' -mtime +"$DAYS" -print0
+  fi
+
+  # Yarn berry global hardlink store (nmMode: hardlinks-global). -links 1 keeps
+  # every .dat still hardlinked into some node_modules: removing those frees
+  # nothing and would only make the next install re-extract them.
+  local berryStore="$HOME/.yarn/berry/store"
+  if [ -d "$berryStore" ]; then
+    found=1
+    _prune 'yarn berry hardlink store' find "$berryStore" -type f -name '*.dat' -links 1 -mtime +"$DAYS" -print0
+  fi
+
+  [ "$found" -eq 1 ] || _skip 'no yarn cache found'
+}
+
+clean_pnpm() {
+  _section 'pnpm'
+  local active='' storeRoots=() root before after
+
+  if command -v pnpm >/dev/null 2>&1; then
+    active=$(pnpm store path 2>/dev/null || true)
+  fi
+
+  if [ -n "$active" ] && [ -d "$active" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf "    ${YELLOW}would run${NOCOLOR} pnpm store prune (store is %s)\n" "$(_human "$(_size_kb "$active")")"
+    else
+      # pnpm's store is content-addressed and indexed in index.db, so a raw
+      # age sweep would leave the index pointing at missing files. `store prune`
+      # is the supported equivalent: it drops packages no project references
+      # any more. It is not age-based, hence no --days here.
+      before=$(_size_kb "$active")
+      pnpm store prune
+      after=$(_size_kb "$active")
+      _report_delta 'pnpm store prune' "$before" "$after"
+    fi
+    storeRoots+=("$(dirname "$active")")
+  else
+    _skip 'pnpm not installed or no store'
+  fi
+
+  storeRoots+=("$HOME/Library/pnpm/store" "$HOME/.pnpm-store")
+
+  # Stores written by older pnpm versions (v3, v10, ...) are dead weight once
+  # the current version moved to a new layout, but only removed past the age
+  # threshold so a recently used one is left alone.
+  local seen=''
+  for root in "${storeRoots[@]}"; do
+    [ -d "$root" ] || continue
+    case "$seen" in *":$root:"*) continue ;; esac
+    seen="$seen:$root:"
+    _prune "obsolete stores in ${root/#$HOME/\~}" \
+      find "$root" -mindepth 1 -maxdepth 1 -type d ! -path "$active" -mtime +"$DAYS" -print0
+  done
+}
+
+clean_bun() {
+  _section 'bun'
+  local cache=''
+  if command -v bun >/dev/null 2>&1; then
+    cache=$(bun pm cache 2>/dev/null || true)
+  fi
+  [ -n "$cache" ] || cache="$HOME/.bun/install/cache"
+  if [ ! -d "$cache" ]; then
+    _skip 'no bun cache found'
+    return 0
+  fi
+
+  # Extracted packages are <name>@<version>@@<registry>@@<hash> directories, at
+  # depth 1 for unscoped names and depth 2 under @scope/. -type d leaves the
+  # version symlinks (<name>/<version>@@@1) alone; they are swept below.
+  _prune 'bun packages' \
+    find "$cache" -mindepth 1 -maxdepth 2 -type d -name '*@*@@*' -mtime +"$DAYS" -print0
+  _prune 'bun tarballs' \
+    find "$cache" -mindepth 1 -maxdepth 1 -type f -name '*.npm' -mtime +"$DAYS" -print0
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    return 0
+  fi
+
+  # Symlinks left pointing at the packages just removed, then the now-empty
+  # <name>/ and @scope/ directories.
+  find "$cache" -mindepth 1 -type l -print0 2>/dev/null |
+    while IFS= read -r -d '' link; do
+      [ -e "$link" ] || rm -f "$link"
+    done
+  find "$cache" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+}
+
+clean_npm() {
+  _section 'npm'
+  if ! command -v npm >/dev/null 2>&1; then
+    _skip 'npm not installed'
+    return 0
+  fi
+
+  local cacache
+  cacache="$(npm config get cache)/_cacache"
+  if [ ! -d "$cacache" ]; then
+    _skip 'no npm cache found'
+    return 0
+  fi
+
+  # cacache stores each payload once under content-v2 and points at it from
+  # index-v5. Dropping content leaves dangling index entries, which npm treats
+  # as a cache miss; `npm cache verify` then garbage-collects the index.
+  _prune 'npm cacache content' \
+    find "$cacache/content-v2" -type f -mtime +"$DAYS" -print0
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "    ${YELLOW}would run${NOCOLOR} npm cache verify\n"
+    return 0
+  fi
+  npm cache verify >/dev/null
+  printf "    ${GREEN}reindexed${NOCOLOR} npm cacache\n"
+}
+
+clean_gradle() {
+  _section 'Gradle'
+  # Gradle usually runs through ./gradlew, without any global binary, so the
+  # user home is the only reliable sign it is in use.
+  local gradleHome="${GRADLE_USER_HOME:-$HOME/.gradle}"
+  if [ ! -d "$gradleHome" ]; then
+    _skip 'no Gradle user home found'
+    return 0
+  fi
+
+  # Running daemons keep the caches open and memory-mapped: deleting under
+  # them corrupts their state, so they are stopped first. This aborts any
+  # build in progress.
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if pgrep -f 'org.gradle.launcher.daemon' >/dev/null 2>&1; then
+      printf "    ${YELLOW}would stop${NOCOLOR} running Gradle daemons\n"
+    fi
+  elif pkill -f 'org.gradle.launcher.daemon' 2>/dev/null; then
+    printf "    ${GREEN}stopped${NOCOLOR} Gradle daemons\n"
+  fi
+
+  # Per-Gradle-version directories (caches/<version>, daemon/<version>) and
+  # wrapper distributions. A wrapper dist removed while a project still pins
+  # it is downloaded again by the next ./gradlew run.
+  if [ -d "$gradleHome/caches" ]; then
+    _prune 'old version caches' \
+      find "$gradleHome/caches" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -mtime +"$DAYS" -print0
+  fi
+  if [ -d "$gradleHome/daemon" ]; then
+    _prune 'old daemon logs' \
+      find "$gradleHome/daemon" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -mtime +"$DAYS" -print0
+  fi
+  if [ -d "$gradleHome/wrapper/dists" ]; then
+    _prune 'old wrapper dists' \
+      find "$gradleHome/wrapper/dists" -mindepth 1 -maxdepth 1 -type d -mtime +"$DAYS" -print0
+  fi
+
+  # fileHashes only memoizes input file hashes and is rebuilt on the next
+  # build. It is a known source of corruption ("Could not read ... fileHashes")
+  # after a crash, hence wiped for every version regardless of age.
+  if [ -d "$gradleHome/caches" ]; then
+    _prune 'fileHashes caches' \
+      find "$gradleHome/caches" -mindepth 2 -maxdepth 2 -type d -name fileHashes -print0
+  fi
+}
+
+clean_xcode() {
+  _section 'Xcode'
+  local developer="$HOME/Library/Developer"
+  if [ ! -d "$developer" ]; then
+    _skip 'no ~/Library/Developer'
+    return 0
+  fi
+
+  # Build products and indexes, all regenerated by the next build.
+  local derived="$developer/Xcode/DerivedData"
+  if [ -d "$derived" ]; then
+    _prune 'DerivedData' find "$derived" -mindepth 1 -maxdepth 1 -print0
+  fi
+
+  # Offline copy of the developer documentation, downloaded again on demand.
+  local docCache="$developer/Xcode/DocumentationCache"
+  if [ -d "$docCache" ]; then
+    _prune 'DocumentationCache' find "$docCache" -mindepth 1 -maxdepth 1 -print0
+  fi
+
+  # Symbols copied from each physical device (iOS, watchOS, tvOS, ...) the
+  # first time it is connected with a given OS build. Only the newest major OS
+  # version present is kept, per folder: a device still on an older major
+  # version gets its symbols copied again on its next connection.
+  local deviceSupport os newest
+  for deviceSupport in "$developer/Xcode/"*'OS DeviceSupport'; do
+    [ -d "$deviceSupport" ] || continue
+    os=$(basename "$deviceSupport" ' DeviceSupport')
+    newest=$(_os_newest_major "$deviceSupport")
+    if [ "$newest" -eq 0 ]; then
+      continue
+    fi
+    _prune "$os DeviceSupport older than $os $newest" \
+      _os_entries_below "$deviceSupport" "$newest"
+  done
+
+  # Archives/<YYYY-MM-DD>/*.xcarchive. An archive holds the dSYMs needed to
+  # symbolicate crash reports of the build it produced; for App Store builds
+  # they can be downloaded again from App Store Connect, not for ad-hoc ones.
+  local archives="$developer/Xcode/Archives"
+  if [ -d "$archives" ]; then
+    _prune 'archives' \
+      find "$archives" -mindepth 1 -maxdepth 1 -type d -mtime +"$DAYS" -print0
+  fi
+
+  # Simulators whose runtime is no longer installed. xcode-select is checked
+  # first: without developer tools, the xcrun shim pops an install dialog.
+  if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find simctl >/dev/null 2>&1; then
+    _skip 'simctl not available, simulators left alone'
+    return 0
+  fi
+  local udids="$WORKDIR/udids" udid count kb=0
+  xcrun simctl list devices unavailable 2>/dev/null |
+    grep -oE '[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}' >"$udids" || true
+  count=$(wc -l <"$udids" | tr -d ' ')
+  if [ "$count" -eq 0 ]; then
+    printf "    ${DARKGRAY}unavailable simulators: nothing to remove${NOCOLOR}\n"
+    return 0
+  fi
+  while IFS= read -r udid; do
+    kb=$((kb + $(_size_kb "$developer/CoreSimulator/Devices/$udid")))
+  done <"$udids"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "    ${YELLOW}would remove${NOCOLOR} unavailable simulators: %s, %s\n" "$count" "$(_human "$kb")"
+  else
+    xcrun simctl delete unavailable
+    printf "    ${GREEN}removed${NOCOLOR} unavailable simulators: %s, %s\n" "$count" "$(_human "$kb")"
+  fi
+  RECLAIMED_KB=$((RECLAIMED_KB + kb))
+}
+
+clean_cocoapods() {
+  _section 'CocoaPods'
+  local cache="$HOME/Library/Caches/CocoaPods"
+  if [ ! -d "$cache" ]; then
+    _skip 'no CocoaPods cache found'
+    return 0
+  fi
+
+  # Download cache only: each project keeps its own copy under Pods/, and the
+  # next `pod install` downloads whatever it misses (equivalent to
+  # `pod cache clean --all`, without requiring pod to be installed).
+  _prune 'CocoaPods cache' find "$cache" -mindepth 1 -maxdepth 1 -print0
+}
+
+clean_swiftpm() {
+  _section 'SwiftPM'
+  local cache="$HOME/Library/Caches/org.swift.swiftpm"
+  if [ ! -d "$cache" ]; then
+    _skip 'no SwiftPM cache found'
+    return 0
+  fi
+
+  # Git mirrors of package repositories, binary artifacts and manifest caches.
+  # Projects keep their checkouts under .build or DerivedData/SourcePackages;
+  # the next package resolution clones again whatever it misses.
+  _prune 'SwiftPM cache' find "$cache" -mindepth 1 -maxdepth 1 -print0
+}
+
+clean_cypress() {
+  _section 'Cypress'
+  local cache="${CYPRESS_CACHE_FOLDER:-$HOME/Library/Caches/Cypress}"
+  if [ ! -d "$cache" ]; then
+    _skip 'no Cypress cache found'
+    return 0
+  fi
+
+  # One directory per binary version. The binary is only fetched by the npm
+  # postinstall, so a project still pinned to a removed version needs
+  # `npx cypress install` (or a fresh install) before its next run.
+  _prune 'Cypress binaries' \
+    find "$cache" -mindepth 1 -maxdepth 1 -type d -mtime +"$DAYS" -print0
+}
+
+main() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n | --dry-run) DRY_RUN=1 ;;
+      -d | --days)
+        shift
+        DAYS="${1:-}"
+        ;;
+      --days=*) DAYS="${1#--days=}" ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      brew | yarn | pnpm | bun | npm | gradle | xcode | cocoapods | swiftpm | cypress) SECTIONS+=("$1") ;;
+      *)
+        echo -e "${RED}Unknown argument: $1${NOCOLOR}" >&2
+        usage >&2
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  case "$DAYS" in
+    '' | *[!0-9]*)
+      echo -e "${RED}--days expects a number of days.${NOCOLOR}" >&2
+      exit 1
+      ;;
+  esac
+
+  if [ "${#SECTIONS[@]}" -eq 0 ]; then
+    SECTIONS=("${ALL_SECTIONS[@]}")
+  fi
+
+  local freeBefore
+  freeBefore=$(_free_kb)
+  printf "Free space: %s\n" "$(_human "$freeBefore")"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "${YELLOW}Dry run${NOCOLOR}: nothing will be removed. Threshold: %s days.\n" "$DAYS"
+  else
+    printf "Removing cache entries older than %s days.\n" "$DAYS"
+  fi
+
+  local section
+  for section in "${SECTIONS[@]}"; do
+    "clean_$section"
+  done
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "\n${BLUE}Total that would be freed: %s${NOCOLOR}\n" "$(_human "$RECLAIMED_KB")"
+  else
+    printf "\n${GREEN}Total freed: %s${NOCOLOR}\n" "$(_human "$RECLAIMED_KB")"
+    # APFS can report less than the total above until local Time Machine
+    # snapshots holding the removed blocks expire.
+    printf "Free space: %s (was %s)\n" "$(_human "$(_free_kb)")" "$(_human "$freeBefore")"
+  fi
+}
+
+main "$@"
